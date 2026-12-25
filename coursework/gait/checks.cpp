@@ -1,4 +1,6 @@
 #include "metrics.hpp"
+#include "inputs.hpp"
+#include "treadmill.hpp"
 #include "pairing.hpp"
 
 #include <cmath>
@@ -80,6 +82,90 @@ void check_metrics()
     std::cout << "synthetic metrics: 120 steps/min, 0.5 s step, 1 s stride, 0.3 m step, 0.6 m stride, 0.6 m/s\n";
 }
 
+void check_treadmill()
+{
+    for (auto bad:{"","   ","-3","nan","inf","0","3.4,5","1 km/h","0x2"})
+    {
+        bool refused=false;
+        try { belt_speed(bad); } catch (const std::invalid_argument &) { refused=true; }
+        require(refused,"invalid explicit belt speed");
+    }
+    require(near(belt_speed("3,6"),1) && near(belt_speed("3.6"),1),"decimal and SI conversion");
+    Json source={{"serial","A"},{"color_profile",30},{"depth_profile",30}},other=source;
+    other["serial"]="B";
+    require(!same_camera(source,other) && same_camera(source,source),"stale calibration rejected");
+    other=source; other["depth_profile"]=15;
+    require(!same_camera(source,other),"profile change");
+    Floor plane{{0,0,0},{1,0,0},{0,1,0},{0,0,1}};
+    std::vector<PoseSample> poses;
+    std::vector<Pixels> projected;
+    for (int i=0;i<300;++i)
+    {
+        if (i==32 || i==173) continue;
+        double t=i/30.;
+        PoseSample pose{t,static_cast<uint64_t>(i)};
+        Pixels pixel;
+        for (int s:{0,1})
+        {
+            double phase=2*M_PI*t+s*M_PI;
+            double x=.24*std::cos(phase);
+            double z=std::sin(phase)<0?.10:.01;
+            pose.points[s]=Vec3{0,0,1};
+            pose.points[8+s]=Vec3{x+.12,0,z};
+            pose.points[4+s]=Vec3{x,0,z+.1};
+            pixel[s]=500;
+            pixel[8+s]=500+300*(x+.12);
+            pixel[4+s]=500+300*x;
+        }
+        poses.push_back(pose);
+        projected.push_back(pixel);
+    }
+    AnalysisOptions options;
+    options.protocol.treadmill=true;
+    options.steady=true;
+    options.setup="confirmed";
+    auto calc=[&]{return treadmill_analysis(poses,projected,plane,options,false);};
+    auto base=calc();
+    require(near(base.cadence,120) && base.contacts.size()>=15 && near(measure(base.contacts).cadence,120)
+        && !measure(base.contacts).step_length,"heel loss, dropped frames, timing without speed");
+    options.protocol.belt_m_s=belt_speed("3,6");
+    auto moving=calc();
+    require(moving.cadence==base.cadence && moving.contacts.size()==base.contacts.size() &&
+        near(measure(moving.contacts).step_length,.5) && near(measure(moving.contacts).stride_length,1) &&
+        !measure(moving.contacts).speed,"single positive belt correction, no independent speed");
+    options.protocol.belt_m_s=2;
+    require(near(measure(calc().contacts).cadence,120) && near(measure(calc().contacts).step_length,1),"speed invariance");
+    auto image=treadmill_analysis(poses,projected,{},options,false);
+    require(near(image.cadence,120) && image.contacts.empty(),"projected rhythm only");
+    require(!treadmill_analysis(poses,projected,plane,options,true).cadence,"multiple people");
+    plane.along.x=-1;
+    require(calc().contacts.empty(),"reversed forward axis");
+    plane.along.x=1;
+    options.setup="diagnostic";
+    require(calc().contacts.empty(),"unconfirmed setup");
+    options.setup="confirmed";
+    options.steady=false;
+    require(calc().contacts.empty(),"available window is not verified walking");
+    options.steady=true;
+    poses[6].points[8].reset();
+    for (size_t i=116;i<124;++i) poses[i].points[8].reset();
+    auto gap=calc();
+    require(gap.trace[6]["L_filled"]==true && gap.trace[119]["L_filled"]==false &&
+        gap.contacts.size()>=3 && (gap.contacts.front().frame>124 || gap.contacts.back().frame<116),
+        "one hole flagged and long break splits contact runs");
+    for (size_t i=0;i<poses.size();++i)
+        for (int j:{4,8})
+        {
+            projected[i][j+1]=projected[i][j];
+            poses[i].points[j+1]=poses[i].points[j];
+        }
+    require(!calc().cadence && calc().contacts.empty(),"side confusion rejected");
+    for (auto &row:projected) row=projected.front();
+    for (auto &p:poses) p.points=poses.front().points;
+    require(!calc().cadence && calc().contacts.empty(),"stillness");
+    std::cout<<"treadmill input, geometry, breaks, projections and speed invariance passed\n";
+}
+
 void check_detector()
 {
     const Floor floor{{0,0,0},{1,0,0},{0,1,0},{0,0,1}};
@@ -105,6 +191,24 @@ void check_detector()
     require(reason.empty() && contacts.size()==10 && near(measure(contacts,speed).cadence,120),
             "detector reconstructs alternating synthetic contacts");
     require(near(speed,0.6),"known synthetic speed");
+    auto treadmill = samples;
+    for (auto &sample : treadmill)
+        for (auto &point : sample.points)
+            if (point)
+                point->x -= 0.6 * sample.time_s;
+    const auto timed = detect_contacts(treadmill,floor,reason,speed,{true,{}});
+    const auto temporal = measure(timed,speed);
+    require(!speed && reason.empty() && near(temporal.cadence,120) && !temporal.step_length &&
+            !temporal.stride_length,"treadmill timing with unknown speed");
+    const auto moving = detect_contacts(treadmill,floor,reason,speed,{true,0.6});
+    const auto distances = measure(moving,speed);
+    require(!speed && near(distances.step_length,0.3) && near(distances.stride_length,0.6),
+            "belt displacement corrects contact coordinates without inventing measured speed");
+    for (auto &sample : treadmill)
+        for (int j = 6; j < 10; ++j)
+            sample.points[j]->z = 0.015;
+    require(detect_contacts(treadmill,floor,reason,speed,{true,0.6}).empty() && !reason.empty(),
+            "a still person on the treadmill has no steps");
     for (size_t i = 40; i < 47; ++i)
         samples[i].points[6].reset();
     require(!smooth(samples)[42].points[6], "filter preserves missing data");
@@ -127,6 +231,7 @@ int main()
         check_pairs();
         check_metrics();
         check_detector();
+        check_treadmill();
         return 0;
     }
     catch (const std::exception &error)

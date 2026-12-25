@@ -1,4 +1,5 @@
 #include "analysis.hpp"
+#include "treadmill.hpp"
 #include "image.hpp"
 #include "pose.hpp"
 
@@ -156,6 +157,8 @@ Json metrics_json(const Metrics &m)
 }
 }
 
+#include "belt.inc"
+
 void validate_participant(const std::string &code)
 {
     if (code.empty() || code.size() > 32 ||
@@ -180,6 +183,21 @@ Json run_analysis(const fs::path &source, const fs::path &output, const Recordin
     std::optional<Floor> floor;
     if (!options.floor_path.empty())
         floor = read_floor(options.floor_path);
+    const bool treadmill=options.protocol.treadmill;
+    Json calibration=nullptr;
+    auto session=session_info(source);
+    if (treadmill && floor)
+    {
+        auto file=options.floor_path.parent_path()/"calibration.json";
+        if (fs::exists(file))
+        {
+            std::ifstream(file)>>calibration;
+            auto origin=session_info(calibration.at("cal").get<std::string>());
+            if (model_sha256(options.floor_path)!=calibration.at("sha256") ||
+                !same_camera(origin,session))
+                throw std::runtime_error("Другая камера, профиль или файл плоскости. Повторите CAL");
+        }
+    }
     std::vector<Contact> manual;
     if (!options.manual_path.empty())
         manual = manual_contacts(options.manual_path, recording, pairing);
@@ -199,7 +217,7 @@ Json run_analysis(const fs::path &source, const fs::path &output, const Recordin
             {
                 const auto &p = *row.joints[joint].rgb;
                 marks.push_back({p.x,p.y,joint % 2 == 0,row.joints[joint].xyz.has_value(),
-                                 joint >= 6 && (contact_mask & (1u << (joint % 2))) != 0});
+                                 (treadmill ? joint >= 8 : joint >= 6) && (contact_mask & (1u << (joint % 2))) != 0});
             }
         const auto relative = fs::path("overlay") / (std::to_string(row.pose.frame) + ".jpg");
         save_jpeg(output / relative,rgb,marks);
@@ -250,7 +268,7 @@ Json run_analysis(const fs::path &source, const fs::path &output, const Recordin
                 for (auto &joint : row.joints)
                     joint.quality = "multiple_people";
         }
-        if (options.overlay_step && (i % options.overlay_step == 0 || i+1 == pairing.pairs.size()))
+        if (treadmill || (options.overlay_step && (i % options.overlay_step == 0 || i+1 == pairing.pairs.size())))
             preview(i,rgb,row);
         rows.push_back(std::move(row));
     });
@@ -264,14 +282,31 @@ Json run_analysis(const fs::path &source, const fs::path &output, const Recordin
     std::optional<double> speed;
     std::vector<Contact> contacts;
     const bool target_profile = recording.fps[color] == 30 && recording.fps[depth] == 30;
-    if (!options.walking_interval)
-        reason = "Оператор не подтвердил границы прямолинейного прохода";
+    Treadmill result;
+    if (treadmill)
+    {
+        std::vector<Pixels> projected(rows.size());
+        for (size_t i=0;i<rows.size();++i)
+            for (size_t j=0;j<joint_count;++j)
+            {
+                auto &entry=rows[i].joints[j];
+                if (entry.rgb && (entry.xyz || std::string_view(entry.quality)=="no_depth"))
+                    projected[i][j]=entry.rgb->x;
+            }
+        result=treadmill_analysis(samples,projected,floor,options,multi_pose!=0);
+        contacts=result.contacts;
+        reason=result.reason;
+    }
+    else if (!options.walking_interval)
+        reason = options.protocol.treadmill ? "Укажите интервал равномерной ходьбы на тредмиле" :
+                                               "Оператор не подтвердил границы прямолинейного прохода";
     else if (!target_profile || static_cast<double>(pairing.pairs.size())/pairing.expected < 0.90)
         reason = "Выбранный участок не соответствует требованиям к частоте или доле RGB-D пар";
     else if (!floor)
-        reason = "Нет калибровки пола и оси движения";
+        reason = options.protocol.treadmill ? "Выберите калибровку по записи пустого полотна" :
+                                               "Нет калибровки пола и оси движения";
     else
-        contacts = detect_contacts(samples,*floor,reason,speed);
+        contacts = detect_contacts(samples,*floor,reason,speed,options.protocol);
 
     if (!contacts.empty())
     {
@@ -357,6 +392,9 @@ Json run_analysis(const fs::path &source, const fs::path &output, const Recordin
         {"settings",{{"mediapipe",backend.version()},{"model",options.model.filename().string()},
             {"model_asset",fs::absolute(options.model).string()},{"model_sha256",model_sha256(options.model)},
             {"pose_confidence",confidence},
+            {"walking_mode",options.protocol.treadmill ? "treadmill" : "overground"},
+            {"belt_speed_input_m_s",nullable(options.protocol.belt_m_s)},
+            {"contact_axis",options.protocol.treadmill ? "belt" : "floor"},
             {"start_s",pairing.start_s},{"end_s",pairing.end_s},{"walking_interval",options.walking_interval},
             {"device",recording.name},{"firmware",recording.firmware},{"usb",recording.usb},
             {"profile_fps",recording.fps},{"tolerance_ms",pairing.tolerance_ms},
@@ -370,9 +408,65 @@ Json run_analysis(const fs::path &source, const fs::path &output, const Recordin
     };
     for (const auto &entry : overlays_by_index)
         report["overlays"].push_back(entry.second);
+    auto full=pair_frames(recording);
+    report["full"]={{"paired",full.pairs.size()},{"expected",full.expected},{"extent",full.end_s},
+        {"color",recording.frames[color].size()},{"depth",recording.frames[depth].size()}};
+    report["session_id"]=session.value("session_id",source.parent_path().filename().string());
+    report["analysis_id"]=output.filename().string();
+    report["schema_version"]=2;
+    if (treadmill)
+    {
+        auto &settings=report["settings"];
+        settings["belt_input_kmh"]=options.belt_input.empty()?Json(nullptr):Json(options.belt_input);
+        settings["belt_source"]=options.belt_input.empty()?"unknown":"operator_setpoint";
+        settings["belt_origin_s"]=samples.front().time_s;
+        settings["setup"]=floor ? options.setup : "none";
+        settings["calibration"]=calibration;
+        if (floor) settings["floor_file"]=fs::absolute(options.floor_path).string();
+        settings["window_method"]=options.window_method.empty()?"explicit":options.window_method;
+        settings["walking_interval"]=options.steady;
+        settings["contact_landmark"]="foot_index";
+        settings["length_method"]="estimate_belt";
+        report["trajectory"]=result.trace;
+        bool spatial=result.method=="3D L−R";
+        report["trajectory_units"]=spatial?"m":"px";
+        report["trajectory_axis"]=spatial?"toe_pelvis_along":"toe_pelvis_rgb";
+        report["candidates"]=result.candidates;
+        report["rhythm"]=result.fits;
+        report["approx_method"]=result.method;
+        report["metrics"]["approx_cadence_steps_min"]=nullable(result.cadence);
+        if (result.cadence && contacts.empty()) report["status"]="approximate_only";
+        auto &missing=report["unavailable"]=Json::object();
+        for (auto &[key,value]:report["metrics"].items())
+            if (value.is_null())
+            {
+                if (key=="speed_m_s") missing[key]="Нет независимого измерения скорости";
+                else if (key=="approx_cadence_steps_min") missing[key]=result.frequency_reason;
+                else if (key.find("length")!=std::string::npos && !options.protocol.belt_m_s)
+                    missing[key]="Нет заданной скорости полотна";
+                else if (!reason.empty()) missing[key]=reason;
+                else if (key.find("asymmetry")!=std::string::npos)
+                    missing[key]="Нужно не менее двух пригодных шагов каждой стороны";
+                else missing[key]="Нет последовательного роста координаты на ленте";
+            }
+        std::ofstream trace(output/"trace.csv"),candidates(output/"candidates.csv");
+        trace.exceptions(std::ios::badbit|std::ios::failbit);
+        candidates.exceptions(std::ios::badbit|std::ios::failbit);
+        auto dump=[](std::ostream &o,const Json &array,const std::vector<std::string> &keys){
+            for (auto &k:keys) o<<k<<(&k==&keys.back()?'\n':',');
+            for (auto &item:array)
+                for (auto &k:keys)
+                {
+                    if (!item.at(k).is_null()) o<<item.at(k);
+                    o<<(&k==&keys.back()?'\n':',');
+                }
+        };
+        dump(trace,result.trace,{"frame","s","segment","L","R","L_ankle","R_ankle","L_height_m","R_height_m","L_filled","R_filled"});
+        dump(candidates,result.candidates,{"frame","s","side","segment","before","after","height_before_m","height_after_m","accepted","reason"});
+    }
     if (!manual.empty())
     {
-        if (!options.walking_interval || !floor || !target_profile || ratio < 0.90)
+        if ((!treadmill && (!options.walking_interval || !floor)) || !target_profile || ratio < 0.90)
             throw std::runtime_error("Для сравнения необходим калиброванный участок ходьбы с пригодными RGB-D данными");
         const auto comparison = compare_contacts(manual,contacts);
         report["reference"] = {{"annotations",fs::absolute(options.manual_path).string()},

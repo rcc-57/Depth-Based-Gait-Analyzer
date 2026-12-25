@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include "inputs.hpp"
 #include "analysis.hpp"
 #include "image.hpp"
 
@@ -6,6 +7,10 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <system_error>
 #include <ctime>
 #include <iostream>
 #include <stdexcept>
@@ -27,6 +32,47 @@ std::string utc_now()
     std::strftime(iso, sizeof(iso), "%FT%TZ", &utc);
     return iso;
 }
+
+// Only the USB worker runs through sudo. Keep the directory read-only to the
+// operator while writing, then hand back just this session's files.
+class SessionOwner
+{
+    int directory = -1;
+    uid_t owner = 0;
+    gid_t group = 0;
+
+public:
+    SessionOwner(const fs::path &path, bool guided)
+    {
+        if (!guided || geteuid() != 0)
+            return;
+        owner = std::stoul(std::getenv("SUDO_UID") ? std::getenv("SUDO_UID") : "0");
+        group = std::stoul(std::getenv("SUDO_GID") ? std::getenv("SUDO_GID") : "0");
+        if (!owner)
+            throw std::runtime_error("Запустите лабораторный режим от обычного пользователя");
+        directory = open(path.c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY);
+        if (directory < 0 || fchmod(directory,0711) != 0)
+            throw std::system_error(errno,std::generic_category(),"Не удалось открыть каталог записи");
+    }
+
+    void share_preview() const
+    {
+        if (directory >= 0 && fchownat(directory,"preview.tmp.jpg",owner,group,AT_SYMLINK_NOFOLLOW) != 0)
+            throw std::system_error(errno,std::generic_category(),"Нет доступа к кадру");
+    }
+
+    ~SessionOwner()
+    {
+        if (directory < 0)
+            return;
+        for (const char *name : {"session.json","session.complete.json","recording.partial.db3","recording.db3"})
+            if (fchownat(directory,name,owner,group,AT_SYMLINK_NOFOLLOW) != 0 && errno != ENOENT)
+                std::cerr << "Не удалось передать права на " << name << '\n';
+        fchmod(directory,0700);
+        fchown(directory,owner,group);
+        close(directory);
+    }
+};
 
 bool is_d455f(const rs2::device &device)
 {
@@ -77,7 +123,7 @@ rs2::config camera_config(const rs2::pipeline &pipeline, const rs2::device &devi
 }
 }
 
-void capture_live(const fs::path &directory, const std::string &participant, double seconds, bool record)
+void capture_live(const fs::path &directory, const std::string &participant, double seconds, bool record, bool guided, const std::string &belt, bool treadmill)
 {
     validate_participant(participant);
     if (!(seconds >= 1 && seconds <= 120))
@@ -118,6 +164,8 @@ void capture_live(const fs::path &directory, const std::string &participant, dou
     const auto date = utc_now();
     if (!fs::create_directory(directory))
         throw std::runtime_error("Каталог сеанса уже существует");
+    SessionOwner owner(directory,guided);
+    const auto stop_file = fs::path(directory.string() + ".stop");
     const auto partial = directory / "recording.partial.db3";
     const auto finished = directory / "recording.db3";
     const auto metadata = directory / "session.json";
@@ -126,55 +174,70 @@ void capture_live(const fs::path &directory, const std::string &participant, dou
         {"device",info(*selected,RS2_CAMERA_INFO_NAME)},{"serial",serial},
         {"firmware",info(*selected,RS2_CAMERA_INFO_FIRMWARE_VERSION)},{"usb",info(*selected,RS2_CAMERA_INFO_USB_TYPE_DESCRIPTOR)},
         {"recording",partial.filename().string()}};
+    if (treadmill)
+    {
+        session["walking_mode"] = "treadmill";
+        session["belt_input_kmh"] = belt.empty() ? Json(nullptr) : Json(belt);
+        session["belt_speed_input_m_s"] = belt.empty() ? Json(nullptr) : Json(belt_speed(belt));
+        session["belt_source"] = belt.empty() ? "unknown" : "operator_setpoint";
+    }
     if (record)
         write_json(metadata,session);
 
-    rs2::pipeline pipeline(context);
-    auto config = camera_config(pipeline,*selected);
-    if (record)
-        config.enable_record_to_file(partial.string());
-    const auto profiles = pipeline.start(config);
-    const auto rgb_intrinsics = profiles.get_stream(RS2_STREAM_COLOR).as<rs2::video_stream_profile>().get_intrinsics();
-    const auto z_intrinsics = profiles.get_stream(RS2_STREAM_DEPTH).as<rs2::video_stream_profile>().get_intrinsics();
-    session["color_profile"] = {{"width",rgb_intrinsics.width},{"height",rgb_intrinsics.height},{"format","RGB8"},{"fps",30}};
-    session["depth_profile"] = {{"width",z_intrinsics.width},{"height",z_intrinsics.height},{"format","Z16"},{"fps",30}};
-
-    using Clock = std::chrono::steady_clock;
-    const auto start = Clock::now();
-    auto last_rgb = start, last_depth = start;
-    auto last_preview = start - std::chrono::seconds(1);
+    // Release all recorder handles before reopening the SQLite container.
     size_t complete = 0;
-    while (!stop_requested && std::chrono::duration<double>(Clock::now()-start).count() < seconds)
     {
-        rs2::frameset frames;
-        const bool got = pipeline.try_wait_for_frames(&frames,250);
-        const auto now = Clock::now();
-        if (got)
+        rs2::pipeline pipeline(context);
+        auto config = camera_config(pipeline,*selected);
+        if (record)
+            config.enable_record_to_file(partial.string());
+        const auto profiles = pipeline.start(config);
+        const auto rgb_intrinsics = profiles.get_stream(RS2_STREAM_COLOR).as<rs2::video_stream_profile>().get_intrinsics();
+        const auto z_intrinsics = profiles.get_stream(RS2_STREAM_DEPTH).as<rs2::video_stream_profile>().get_intrinsics();
+        session["color_profile"] = {{"width",rgb_intrinsics.width},{"height",rgb_intrinsics.height},{"format","RGB8"},{"fps",30}};
+        session["depth_profile"] = {{"width",z_intrinsics.width},{"height",z_intrinsics.height},{"format","Z16"},{"fps",30}};
+
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        auto last_rgb = start, last_depth = start;
+        auto last_preview = start - std::chrono::seconds(1);
+        while (!stop_requested && std::chrono::duration<double>(Clock::now()-start).count() < seconds)
         {
-            const auto rgb = frames.get_color_frame();
-            const auto z = frames.get_depth_frame();
-            const bool valid_rgb = rgb && describe_frame(color,rgb,rgb_intrinsics).valid;
-            const bool valid_z = z && describe_frame(depth,z,z_intrinsics).valid;
-            if (valid_rgb)
-                last_rgb = now;
-            if (valid_z)
-                last_depth = now;
-            if (valid_rgb && valid_z)
-                ++complete;
-            if (valid_rgb && now-last_preview >= std::chrono::milliseconds(250))
+            if (guided && fs::exists(stop_file))
+                break;
+            rs2::frameset frames;
+            const bool got = pipeline.try_wait_for_frames(&frames,250);
+            const auto now = Clock::now();
+            if (got)
             {
-                const auto next = directory / "preview.tmp.jpg";
-                save_jpeg(next,rgb);
-                fs::rename(next,directory / "preview.jpg");
-                last_preview = now;
-                if (record && fs::space(directory).available < 200000000)
-                    throw std::runtime_error("Недостаточно свободного места для завершения записи");
+                const auto rgb = frames.get_color_frame();
+                const auto z = frames.get_depth_frame();
+                const bool valid_rgb = rgb && describe_frame(color,rgb,rgb_intrinsics).valid;
+                const bool valid_z = z && describe_frame(depth,z,z_intrinsics).valid;
+                if (valid_rgb)
+                    last_rgb = now;
+                if (valid_z)
+                    last_depth = now;
+                if (valid_rgb && valid_z)
+                    ++complete;
+                if (valid_rgb && (!guided || valid_z) && now-last_preview >= std::chrono::milliseconds(guided ? 100 : 250))
+                {
+                    const auto next = directory / "preview.tmp.jpg";
+                    save_jpeg(next,rgb);
+                    owner.share_preview();
+                    fs::rename(next,directory / "preview.jpg");
+                    last_preview = now;
+                    if (record && fs::space(directory).available < 200000000)
+                        throw std::runtime_error("Недостаточно свободного места для завершения записи");
+                }
             }
+            if (now-std::min(last_rgb,last_depth) > std::chrono::seconds(2))
+                throw std::runtime_error("Потерян цвет или глубина. Сеанс оставлен неполным.");
         }
-        if (now-std::min(last_rgb,last_depth) > std::chrono::seconds(2))
-            throw std::runtime_error("Потерян цвет или глубина. Сеанс оставлен неполным.");
+        pipeline.stop();
+        if (guided)
+            fs::remove(directory / "preview.jpg");
     }
-    pipeline.stop();
     if (!record)
     {
         std::cout << "Предпросмотр завершён\n";

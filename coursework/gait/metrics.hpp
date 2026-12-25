@@ -17,6 +17,12 @@ struct PoseSample
     std::array<std::optional<Vec3>, joint_count> points{};
 };
 
+struct WalkingProtocol
+{
+    bool treadmill = false;
+    std::optional<double> belt_m_s;
+};
+
 struct Contact
 {
     double time_s;
@@ -42,7 +48,8 @@ struct Agreement
 
 std::vector<PoseSample> smooth(const std::vector<PoseSample> &input);
 std::vector<Contact> detect_contacts(const std::vector<PoseSample> &track, const Floor &floor,
-                                     std::string &reason, std::optional<double> &speed);
+                                     std::string &reason, std::optional<double> &speed,
+                                     const WalkingProtocol &protocol = {});
 Metrics measure(const std::vector<Contact> &contacts, std::optional<double> speed = {});
 Agreement compare_contacts(const std::vector<Contact> &reference, const std::vector<Contact> &predicted);
 }

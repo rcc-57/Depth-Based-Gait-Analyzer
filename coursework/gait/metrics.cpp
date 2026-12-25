@@ -139,9 +139,12 @@ std::vector<PoseSample> smooth(const std::vector<PoseSample> &input)
 }
 
 std::vector<Contact> detect_contacts(const std::vector<PoseSample> &track, const Floor &floor,
-                                     std::string &reason, std::optional<double> &speed)
+                                     std::string &reason, std::optional<double> &speed,
+                                     const WalkingProtocol &protocol)
 {
-    if (!straight_pass(track, floor, speed))
+    speed.reset();
+    reason.clear();
+    if (!protocol.treadmill && !straight_pass(track, floor, speed))
     {
         reason = "Движение таза не подтверждает непрерывный прямолинейный проход";
         return {};
@@ -203,6 +206,18 @@ std::vector<Contact> detect_contacts(const std::vector<PoseSample> &track, const
                      [](const auto &a, const auto &b) { return a.time_s < b.time_s; });
     if (!alternating(contacts))
         reason = "Недостаточно последовательных чередующихся контактов";
+    if (protocol.treadmill)
+    {
+        // The belt moves opposite to the forward axis. Transform contact
+        // locations into belt coordinates before taking spatial differences.
+        for (auto &contact : contacts)
+        {
+            if (protocol.belt_m_s && contact.along_m)
+                *contact.along_m += *protocol.belt_m_s * (contact.time_s - track.front().time_s);
+            else
+                contact.along_m.reset();
+        }
+    }
     return contacts;
 }
 

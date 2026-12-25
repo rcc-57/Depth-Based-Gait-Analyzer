@@ -117,7 +117,7 @@ Pairing pair_frames(const Recording &recording, double start_s, std::optional<do
     result.end_s = end_s.value_or(extent);
     if (!std::isfinite(start_s) || !std::isfinite(result.end_s) || start_s < 0 ||
         result.end_s <= start_s || result.end_s > extent + 0.001)
-        throw std::runtime_error("Invalid interval (seconds from the first RGB-D timestamp)");
+        throw std::runtime_error("Проверьте границы интервала в секундах от первой метки RGB-D");
 
     const int fps = std::min(recording.fps[color], recording.fps[depth]);
     if (fps <= 0)

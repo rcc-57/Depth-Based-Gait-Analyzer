@@ -1,4 +1,5 @@
 #include "analysis.hpp"
+#include "inputs.hpp"
 #include "image.hpp"
 #include "live.hpp"
 #include "pairing.hpp"
@@ -130,9 +131,32 @@ double number(const std::string &text)
 int run(int argc, char **argv)
 {
     const std::string command = argc > 1 ? argv[1] : "";
-    if ((command == "record" || command == "preview") && argc == 5)
+    if ((command == "record" || command == "preview") &&
+        argc >= 5)
     {
-        capture_live(argv[2], argv[3], number(argv[4]), command == "record");
+        bool guided = false, treadmill = false;
+        std::string belt;
+        for (int i=5; i<argc; ++i)
+        {
+            std::string key = argv[i];
+            if (key == "--guided") guided = true;
+            else if (key == "--treadmill") treadmill = true;
+            else if (key == "--belt-kmh" && i+1<argc)
+            {
+                belt = argv[++i];
+                treadmill = true;
+                if (!decimal(belt).value_or(0)) throw std::runtime_error("Проверьте скорость полотна");
+            }
+            else throw std::runtime_error("Неизвестный параметр захвата");
+        }
+        capture_live(argv[2], argv[3], number(argv[4]), command == "record", guided, belt, treadmill);
+        return 0;
+    }
+    if (command == "belt" && (argc == 12 || argc == 13))
+    {
+        std::array<double,8> pixels;
+        for (size_t i=0;i<8;++i) pixels[i]=number(argv[i+4]);
+        fit_belt(argv[2],argv[3],pixels,argc==13 ? argv[12] : "");
         return 0;
     }
     if (command == "floor" && argc == 11)
@@ -147,9 +171,11 @@ int run(int argc, char **argv)
     {
         std::cerr << "gait-cli inspect INPUT OUTPUT [--start S --end S --preview-step N]\n"
                      "gait-cli analyze INPUT OUTPUT [--participant CODE --start S --end S --floor FILE --manual CSV]\n"
-                     "                 [--python PATH --model PATH --overlay-step N]\n"
-                     "gait-cli record NEW_SESSION_DIRECTORY PARTICIPANT SECONDS\n"
-                     "gait-cli preview NEW_DIRECTORY PARTICIPANT SECONDS\n"
+                     "                 [--mode treadmill|overground --belt-kmh V] [--python PATH --model PATH --overlay-step N]\n"
+                     "                 [--window paired|edited --steady yes|no --setup confirmed|diagnostic]\n"
+                     "gait-cli belt CAL_DB3 NEW_DIR U1 V1 U2 V2 U3 V3 U4 V4 [CHECK_TXT]\n"
+                     "gait-cli record NEW_SESSION_DIRECTORY PARTICIPANT SECONDS [--guided] [--treadmill] [--belt-kmh V]\n"
+                     "gait-cli preview NEW_DIRECTORY PARTICIPANT SECONDS [--guided]\n"
                      "gait-cli floor INPUT NEW_FILE TIME_S U0 V0 U1 V1 U2 V2\n";
         return 2;
     }
@@ -172,6 +198,23 @@ int run(int argc, char **argv)
         }
         else if (key == "--end")
             end = number(value);
+        else if (command == "analyze" && key == "--mode")
+        {
+            if (value != "overground" && value != "treadmill")
+                throw std::runtime_error("Режим ходьбы: overground или treadmill");
+            options.protocol.treadmill = value == "treadmill";
+        }
+        else if (command == "analyze" && key == "--belt-kmh")
+        {
+            options.belt_input = value;
+            options.protocol.belt_m_s = belt_speed(value);
+        }
+        else if (command == "analyze" && key == "--setup" && (value=="confirmed" || value=="diagnostic"))
+            options.setup=value;
+        else if (command == "analyze" && key == "--window" && (value=="paired" || value=="edited"))
+            options.window_method=value;
+        else if (command == "analyze" && key == "--steady" && (value=="yes" || value=="no"))
+            options.steady=value=="yes";
         else if (command == "analyze" && key == "--participant")
             options.participant = value;
         else if (command == "analyze" && key == "--floor")
@@ -196,7 +239,13 @@ int run(int argc, char **argv)
         else
             throw std::runtime_error("Invalid option: " + key);
     }
+    if (options.protocol.belt_m_s && !options.protocol.treadmill)
+        throw std::runtime_error("Скорость полотна доступна только в режиме --mode treadmill");
     options.walking_interval = explicit_start && end.has_value();
+    if (options.protocol.treadmill && (explicit_start != end.has_value()))
+        throw std::runtime_error("Задайте обе границы участка");
+    if (options.protocol.treadmill && !options.floor_path.empty() && options.setup.empty())
+        throw std::runtime_error("Подтвердите неизменность установки --setup confirmed или выберите --setup diagnostic");
 
     const fs::path output = argv[3];
     if (!fs::create_directory(output))
@@ -208,6 +257,18 @@ int run(int argc, char **argv)
         if (preview_step && stream == color && i % preview_step == 0)
             save_jpeg(output / "preview" / (std::to_string(i) + ".jpg"), frame);
     });
+    const auto full = pair_frames(recording);
+    if (full.pairs.size() >= 3)
+    {
+        auto info = review(recording,full,preview_step);
+        if (command=="inspect") write_json(output/"review.json",info);
+        if (options.protocol.treadmill && !explicit_start)
+        {
+            start=info.at("start");
+            end=info.at("end").get<double>();
+            options.window_method="paired";
+        }
+    }
     const auto pairing = pair_frames(recording, start, end);
     write_inspection(output, recording, pairing);
     for (int s : {color, depth})
@@ -225,6 +286,9 @@ int run(int argc, char **argv)
         throw std::runtime_error("Недостаточно RGB-D пар");
     if (command == "analyze")
     {
+        if (options.protocol.treadmill && (recording.fps[color]!=30 || recording.fps[depth]!=30 ||
+            pairing.pairs.size()<0.90*pairing.expected))
+            throw std::runtime_error("Нужны профили 30 Гц и ≥90% пар. Исправьте участок или выберите другую запись");
         const auto result = run_analysis(argv[2],output,recording,pairing,options);
         std::cout << result.at("status").get<std::string>() << ": "
                   << result.at("reason").get<std::string>() << '\n';
