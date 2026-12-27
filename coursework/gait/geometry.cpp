@@ -52,19 +52,32 @@ Floor make_floor(Vec3 origin, Vec3 forward, Vec3 across)
 Floor read_floor(const fs::path &path)
 {
     std::ifstream input(path);
+    return parse_floor(input);
+}
+
+Floor parse_floor(std::istream &input)
+{
     Vec3 origin{}, forward{}, across{};
     auto read = [&](Vec3 &p) {
         return static_cast<bool>(input >> p.x >> p.y >> p.z) &&
             std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && p.z > 0;
     };
     std::string extra;
-    if (!read(origin) || !read(forward) || !read(across) || (input >> extra))
+    if (!read(origin) || !read(forward) || !read(across))
         throw std::runtime_error("Калибровка требует три строки X Y Z в метрах системы RGB-камеры");
-    return make_floor(origin, forward, across);
+    auto plane = make_floor(origin, forward, across);
+    if (input >> extra)
+    {
+        if (extra != "inverse_depth_offset" || !(input >> plane.inverse_depth_offset) ||
+            !std::isfinite(plane.inverse_depth_offset) || std::abs(plane.inverse_depth_offset) > .06 ||
+            (input >> extra))
+            throw std::runtime_error("Некорректная поправка обратной глубины");
+    }
+    return plane;
 }
 
-DepthToColor::DepthToColor(const Recording &profile)
-    : depth_(profile.intrinsics[depth]), color_(profile.intrinsics[color]),
+DepthToColor::DepthToColor(const Recording &profile, double inverse_depth_offset)
+    : offset_(inverse_depth_offset), depth_(profile.intrinsics[depth]), color_(profile.intrinsics[color]),
       extrinsics_(profile.depth_to_color)
 {
     for (const auto &camera : {depth_, color_})
@@ -99,7 +112,10 @@ void DepthToColor::update(const rs2::depth_frame &frame)
         {
             uint16_t raw = 0;
             std::memcpy(&raw,row+2*x,sizeof(raw));
-            const float distance = raw * scale;
+            const float measured = raw * scale;
+            if (measured < 0.6f || measured > 6.f)
+                continue;
+            const float distance = static_cast<float>(correct_depth(measured,offset_));
             if (distance < 0.6f || distance > 6.f)
                 continue;
             const auto &ray = rays_[y * depth_.width + x];

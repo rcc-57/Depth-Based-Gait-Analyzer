@@ -20,7 +20,8 @@ struct Detection
 class PoseBackend
 {
 public:
-    PoseBackend(const fs::path &python, const fs::path &worker, const fs::path &model);
+    PoseBackend(const fs::path &python, const fs::path &worker, const fs::path &model,
+                const std::string &region, const fs::path &audit);
     ~PoseBackend();
     PoseBackend(const PoseBackend &) = delete;
     PoseBackend &operator=(const PoseBackend &) = delete;

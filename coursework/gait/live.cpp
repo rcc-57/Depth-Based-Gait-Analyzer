@@ -1,4 +1,5 @@
 #include "live.hpp"
+#include <librealsense2/rs_advanced_mode.hpp>
 #include "inputs.hpp"
 #include "analysis.hpp"
 #include "image.hpp"
@@ -197,6 +198,38 @@ void capture_live(const fs::path &directory, const std::string &participant, dou
         session["color_profile"] = {{"width",rgb_intrinsics.width},{"height",rgb_intrinsics.height},{"format","RGB8"},{"fps",30}};
         session["depth_profile"] = {{"width",z_intrinsics.width},{"height",z_intrinsics.height},{"format","Z16"},{"fps",30}};
 
+        // Optional read-only diagnostics. Never switch modes or write a calibration.
+        if (record)
+        {
+            auto device=profiles.get_device();
+            Json details=Json::object();
+            try
+            {
+                auto sensor=device.first<rs2::depth_sensor>();
+                for (auto option : {RS2_OPTION_ENABLE_AUTO_EXPOSURE, RS2_OPTION_LASER_POWER, RS2_OPTION_GAIN,
+                                    RS2_OPTION_EXPOSURE, RS2_OPTION_EMITTER_ENABLED, RS2_OPTION_VISUAL_PRESET,
+                                    RS2_OPTION_DEPTH_UNITS, RS2_OPTION_STEREO_BASELINE, RS2_OPTION_ASIC_TEMPERATURE})
+                {
+                    if (!sensor.supports(option)) continue;
+                    auto limits=sensor.get_option_range(option);
+                    details[rs2_option_to_string(option)]={{"value",sensor.get_option(option)},
+                        {"min",limits.min},{"max",limits.max},{"default",limits.def}};
+                }
+            }
+            catch (const rs2::error &e) { details["options_error"]=e.what(); }
+            try
+            {
+                auto advanced=device.as<rs400::advanced_mode>();
+                if (advanced && advanced.is_enabled())
+                {
+                    const auto table=advanced.get_depth_table();
+                    details["disparity_shift"]=table.disparityShift;
+                    details["depth_units_um"]=table.depthUnits;
+                }
+            }
+            catch (const rs2::error &e) { details["table_error"]=e.what(); }
+            session["depth_at_start"]=details;
+        }
         using Clock = std::chrono::steady_clock;
         const auto start = Clock::now();
         auto last_rgb = start, last_depth = start;

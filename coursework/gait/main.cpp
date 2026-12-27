@@ -159,6 +159,28 @@ int run(int argc, char **argv)
         fit_belt(argv[2],argv[3],pixels,argc==13 ? argv[12] : "");
         return 0;
     }
+    if (command=="floor-cal" && argc==10)
+    {
+        std::array<float,6> pixels{};
+        for (size_t i=0;i<pixels.size();++i) pixels[i]=number(argv[i+4]);
+        fit_corridor(argv[2],argv[3],pixels);
+        return 0;
+    }
+    if (command=="series" && argc>=4)
+    {
+        std::vector<Json> reports;
+        for (int i=3;i<argc;++i)
+        {
+            std::ifstream file(argv[i]);
+            if (!file) throw std::runtime_error("Не удалось открыть результат прохода");
+            reports.push_back(Json::parse(file));
+        }
+        auto result=summarize_walks(reports);
+        if (!fs::create_directory(argv[2])) throw std::runtime_error("Каталог серии уже существует");
+        write_json(fs::path(argv[2])/"series.json",result);
+        std::cout<<result.dump(2)<<'\n';
+        return 0;
+    }
     if (command == "floor" && argc == 11)
     {
         std::array<float,6> pixels{};
@@ -173,9 +195,12 @@ int run(int argc, char **argv)
                      "gait-cli analyze INPUT OUTPUT [--participant CODE --start S --end S --floor FILE --manual CSV]\n"
                      "                 [--mode treadmill|overground --belt-kmh V] [--python PATH --model PATH --overlay-step N]\n"
                      "                 [--window paired|edited --steady yes|no --setup confirmed|diagnostic]\n"
+                     "                 [--events ankle|height] [--pose-region full|center] [--pose-probe full|center (overground trajectories only)]\n"
                      "gait-cli belt CAL_DB3 NEW_DIR U1 V1 U2 V2 U3 V3 U4 V4 [CHECK_TXT]\n"
                      "gait-cli record NEW_SESSION_DIRECTORY PARTICIPANT SECONDS [--guided] [--treadmill] [--belt-kmh V]\n"
                      "gait-cli preview NEW_DIRECTORY PARTICIPANT SECONDS [--guided]\n"
+                     "gait-cli series NEW_DIR RESULT_JSON [RESULT_JSON ...]\n"
+                     "gait-cli floor-cal CAL_DB3 NEW_DIR UA VA UB VB UC VC\n"
                      "gait-cli floor INPUT NEW_FILE TIME_S U0 V0 U1 V1 U2 V2\n";
         return 2;
     }
@@ -184,6 +209,7 @@ int run(int argc, char **argv)
     std::optional<double> end;
     size_t preview_step = 0;
     AnalysisOptions options;
+    bool region_set = false, events_set = false;
     options.python = fs::path(GAIT_DEFAULT_POSE_DEPS) / "venv/bin/python";
     options.model = fs::path(GAIT_DEFAULT_POSE_DEPS) / "pose_landmarker_lite.task";
     for (int i = 4; i < argc; i += 2)
@@ -215,8 +241,20 @@ int run(int argc, char **argv)
             options.window_method=value;
         else if (command == "analyze" && key == "--steady" && (value=="yes" || value=="no"))
             options.steady=value=="yes";
+        else if (command == "analyze" && key == "--events" && (value=="ankle" || value=="height"))
+        {
+            events_set = true;
+            options.ankle_events = value=="ankle";
+        }
         else if (command == "analyze" && key == "--participant")
             options.participant = value;
+        else if (command == "analyze" && key == "--pose-region" && (value=="full" || value=="center"))
+        {
+            options.pose_region = value;
+            region_set = true;
+        }
+        else if (command == "analyze" && key == "--pose-probe" && (value=="full" || value=="center"))
+            options.pose_probe = value;
         else if (command == "analyze" && key == "--floor")
             options.floor_path = value;
         else if (command == "analyze" && key == "--manual")
@@ -242,6 +280,12 @@ int run(int argc, char **argv)
     if (options.protocol.belt_m_s && !options.protocol.treadmill)
         throw std::runtime_error("Скорость полотна доступна только в режиме --mode treadmill");
     options.walking_interval = explicit_start && end.has_value();
+    if (events_set && options.protocol.treadmill)
+        throw std::runtime_error("Выбор --events доступен только для прохода по полу");
+    if (region_set && (options.protocol.treadmill || !options.pose_probe.empty()))
+        throw std::runtime_error("Область распознавания задаётся только для прохода по полу без --pose-probe");
+    if (!options.pose_probe.empty() && (options.protocol.treadmill || !options.floor_path.empty() || !options.manual_path.empty()))
+        throw std::runtime_error("Проверка поз доступна только для траекторий на полу без CAL и ручной разметки");
     if (options.protocol.treadmill && (explicit_start != end.has_value()))
         throw std::runtime_error("Задайте обе границы участка");
     if (options.protocol.treadmill && !options.floor_path.empty() && options.setup.empty())

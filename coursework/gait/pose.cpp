@@ -45,7 +45,8 @@ void transfer(int fd, void *buffer, size_t count, bool writing)
 }
 }
 
-PoseBackend::PoseBackend(const fs::path &python, const fs::path &script, const fs::path &model)
+PoseBackend::PoseBackend(const fs::path &python, const fs::path &script, const fs::path &model,
+                         const std::string &region, const fs::path &audit)
 {
     for (const auto &path : {python, script, model})
         if (!fs::is_regular_file(path))
@@ -70,7 +71,9 @@ PoseBackend::PoseBackend(const fs::path &python, const fs::path &script, const f
         check(posix_spawn_file_actions_adddup2(&actions, child, STDOUT_FILENO), "redirect stdout");
         check(posix_spawn_file_actions_addclose(&actions, child), "close child socket");
         std::string executable = python.string(), program = script.string(), weights = model.string();
-        char *arguments[] = {executable.data(), program.data(), weights.data(), nullptr};
+        std::string mode = region, log = audit.string();
+        char *arguments[] = {executable.data(), program.data(), weights.data(),
+                             mode.data(), log.empty() ? nullptr : log.data(), nullptr};
         check(posix_spawn(&worker_, executable.c_str(), &actions, nullptr, arguments, environ), "start MediaPipe");
         ::close(child);
         child_open = false;

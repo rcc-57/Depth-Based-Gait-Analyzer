@@ -16,7 +16,9 @@ struct AnalysisOptions
     bool walking_interval = false;
     WalkingProtocol protocol;
     std::string belt_input, setup, window_method;
+    std::string pose_probe, pose_region = "full";
     bool steady = false;
+    bool ankle_events = true;
     size_t overlay_step = 3;
 };
 
@@ -33,6 +35,9 @@ Json run_analysis(const fs::path &source, const fs::path &output, const Recordin
                   const Pairing &pairing, const AnalysisOptions &options);
 Json review(const Recording &, const Pairing &, size_t preview_step);
 void fit_belt(const fs::path &,const fs::path &,const std::array<double,8> &pixels, const fs::path &check);
+Json direction_checks(const std::vector<std::vector<Contact>> &passes,double fps);
+Json summarize_walks(const std::vector<Json> &reports);
+void fit_corridor(const fs::path &source, const fs::path &out, const std::array<float,6> &pixels);
 void calibrate(const fs::path &source, const fs::path &output, double time_s,
                const std::array<float, 6> &pixels);
 }
